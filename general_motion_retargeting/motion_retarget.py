@@ -1,4 +1,3 @@
-
 import mink
 import mujoco as mj
 import numpy as np
@@ -17,8 +16,8 @@ class GeneralMotionRetargeting:
         actual_human_height: float = None,
         solver: str="daqp", # change from "quadprog" to "daqp".
         damping: float=5e-1, # change from 1e-1 to 1e-2.
-        verbose: bool=True,
-        use_velocity_limit: bool=False,
+        verbose: bool=False,
+        fixed_joints: dict = None,  # joints to be fixed
     ) -> None:
 
         # load the robot model
@@ -26,32 +25,6 @@ class GeneralMotionRetargeting:
         if verbose:
             print("Use robot model: ", self.xml_file)
         self.model = mj.MjModel.from_xml_path(self.xml_file)
-        
-        # Print DoF names in order
-        print("[GMR] Robot Degrees of Freedom (DoF) names and their order:")
-        self.robot_dof_names = {}
-        for i in range(self.model.nv):  # 'nv' is the number of DoFs
-            dof_name = mj.mj_id2name(self.model, mj.mjtObj.mjOBJ_JOINT, self.model.dof_jntid[i])
-            self.robot_dof_names[dof_name] = i
-            if verbose:
-                print(f"DoF {i}: {dof_name}")
-            
-            
-        print("[GMR] Robot Body names and their IDs:")
-        self.robot_body_names = {}
-        for i in range(self.model.nbody):  # 'nbody' is the number of bodies
-            body_name = mj.mj_id2name(self.model, mj.mjtObj.mjOBJ_BODY, i)
-            self.robot_body_names[body_name] = i
-            if verbose:
-                print(f"Body ID {i}: {body_name}")
-        
-        print("[GMR] Robot Motor (Actuator) names and their IDs:")
-        self.robot_motor_names = {}
-        for i in range(self.model.nu):  # 'nu' is the number of actuators (motors)
-            motor_name = mj.mj_id2name(self.model, mj.mjtObj.mjOBJ_ACTUATOR, i)
-            self.robot_motor_names[motor_name] = i
-            if verbose:
-                print(f"Motor ID {i}: {motor_name}")
 
         # Load the IK config
         with open(IK_CONFIG_DICT[src_human][tgt_robot]) as f:
@@ -80,7 +53,7 @@ class GeneralMotionRetargeting:
         self.human_scale_table = ik_config["human_scale_table"]
         self.ground = ik_config["ground_height"] * np.array([0, 0, 1])
 
-        self.max_iter = 10
+        self.max_iter = 10 # 5
 
         self.solver = solver
         self.damping = damping
@@ -95,14 +68,17 @@ class GeneralMotionRetargeting:
         self.task_errors1 = {}
         self.task_errors2 = {}
 
-        self.ik_limits = [mink.ConfigurationLimit(self.model)]
-        if use_velocity_limit:
-            VELOCITY_LIMITS = {k: 3*np.pi for k in self.robot_motor_names.keys()}
-            self.ik_limits.append(mink.VelocityLimit(self.model, VELOCITY_LIMITS)) 
-            
         self.setup_retarget_configuration()
         
-        self.ground_offset = 0.0
+        self.fixed_joints = fixed_joints or {}
+        self.fixed_joint_indices = {}
+        if self.fixed_joints:
+            for joint_name in self.fixed_joints.keys():
+                joint_id = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_JOINT, joint_name)
+                if joint_id >= 0:
+                    self.fixed_joint_indices[joint_name] = self.model.jnt_qposadr[joint_id]
+                else:
+                    print(f"Warning: Joint '{joint_name}' not found in model")
 
     def setup_retarget_configuration(self):
         self.configuration = mink.Configuration(self.model)
@@ -152,7 +128,6 @@ class GeneralMotionRetargeting:
         human_data = self.to_numpy(human_data)
         human_data = self.scale_human_data(human_data, self.human_root_name, self.human_scale_table)
         human_data = self.offset_human_data(human_data, self.pos_offsets1, self.rot_offsets1)
-        human_data = self.apply_ground_offset(human_data)
         if offset_to_ground:
             human_data = self.offset_human_data_to_ground(human_data)
         self.scaled_human_data = human_data
@@ -179,7 +154,7 @@ class GeneralMotionRetargeting:
             curr_error = self.error1()
             dt = self.configuration.model.opt.timestep
             vel1 = mink.solve_ik(
-                self.configuration, self.tasks1, dt, self.solver, self.damping, self.ik_limits
+                self.configuration, self.tasks1, dt, self.solver, self.damping
             )
             self.configuration.integrate_inplace(vel1, dt)
             next_error = self.error1()
@@ -188,7 +163,7 @@ class GeneralMotionRetargeting:
                 curr_error = next_error
                 dt = self.configuration.model.opt.timestep
                 vel1 = mink.solve_ik(
-                    self.configuration, self.tasks1, dt, self.solver, self.damping, self.ik_limits
+                    self.configuration, self.tasks1, dt, self.solver, self.damping
                 )
                 self.configuration.integrate_inplace(vel1, dt)
                 next_error = self.error1()
@@ -198,7 +173,7 @@ class GeneralMotionRetargeting:
             curr_error = self.error2()
             dt = self.configuration.model.opt.timestep
             vel2 = mink.solve_ik(
-                self.configuration, self.tasks2, dt, self.solver, self.damping, self.ik_limits
+                self.configuration, self.tasks2, dt, self.solver, self.damping
             )
             self.configuration.integrate_inplace(vel2, dt)
             next_error = self.error2()
@@ -208,15 +183,33 @@ class GeneralMotionRetargeting:
                 # Solve the IK problem with the second task
                 dt = self.configuration.model.opt.timestep
                 vel2 = mink.solve_ik(
-                    self.configuration, self.tasks2, dt, self.solver, self.damping, self.ik_limits
+                    self.configuration, self.tasks2, dt, self.solver, self.damping
                 )
                 self.configuration.integrate_inplace(vel2, dt)
                 
                 next_error = self.error2()
                 num_iter += 1
                 
+        qpos = self.configuration.data.qpos.copy()
+
+        # # clip the joints if they're out of range
+        # for i in range( self.model.nu ):
+        #     if qpos[7+i] < self.model.jnt_range[i][0]:
+        #         qpos[7+i] = self.model.jnt_range[i][0]
+        #         self.configuration.data.qpos[:] = qpos
+        #     elif qpos[7+i] > self.model.jnt_range[i][1]:
+        #         qpos[7+i] = self.model.jnt_range[i][1]
+        #         self.configuration.data.qpos[:] = qpos
+        
+        if self.fixed_joints:
+            for joint_name, fixed_value in self.fixed_joints.items():
+                if joint_name in self.fixed_joint_indices:
+                    joint_idx = self.fixed_joint_indices[joint_name]
+                    qpos[joint_idx] = fixed_value
             
-        return self.configuration.data.qpos.copy()
+            self.configuration.data.qpos[:] = qpos
+            
+        return qpos
 
 
     def error1(self):
@@ -302,12 +295,3 @@ class GeneralMotionRetargeting:
             offset_human_data[body_name] = [pos, quat]
             offset_human_data[body_name][0] = pos - np.array([0, 0, lowest_pos]) + np.array([0, 0, ground_offset])
         return offset_human_data
-
-    def set_ground_offset(self, ground_offset):
-        self.ground_offset = ground_offset
-
-    def apply_ground_offset(self, human_data):
-        for body_name in human_data.keys():
-            pos, quat = human_data[body_name]
-            human_data[body_name][0] = pos - np.array([0, 0, self.ground_offset])
-        return human_data

@@ -4,6 +4,8 @@ from general_motion_retargeting import RobotMotionViewer
 import threading
 import argparse
 
+# python scripts/optitrack_to_robot.py --server_ip 192.168.94.127 --client_ip 192.168.97.139  
+
 def main(args):
     # Check if firewall is disabled on this machine
     print("Make sure to disable firewall on both machines:")
@@ -35,7 +37,8 @@ def main(args):
     viewer = RobotMotionViewer(robot_type="unitree_g1")
 
     while True:
-        frame = client.get_frame()
+        # frame = client.get_frame()
+        frame = client.get_frame_upgraded()
         frame_number = client.get_frame_number()
         qpos = retarget.retarget(frame)
         viewer.step(
@@ -48,8 +51,13 @@ def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--server_ip", type=str, default="192.168.200.160")
-    parser.add_argument("--client_ip", type=str, default="192.168.200.117")
+
+    parser.add_argument("--server_ip", type=str, default="192.168.94.127")
+    parser.add_argument("--client_ip", type=str, default="192.168.97.139")
+
+    # parser.add_argument("--client_ip", type=str, default="192.168.94.127")
+    # parser.add_argument("--server_ip", type=str, default="192.168.97.139")
+
     parser.add_argument("--use_multicast", type=bool, default=False)
     parser.add_argument("--robot", type=str, default="unitree_g1")
     args = parser.parse_args()

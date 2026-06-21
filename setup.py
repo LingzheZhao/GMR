@@ -10,10 +10,10 @@ setup(
   long_description_content_type="text/markdown",
   url="https://github.com/YanjieZe/GMR",
   license="MIT",
-  version="0.2.0",
+  version="0.1.0",
   install_requires=[
     "loop_rate_limiters",
-    "mink",
+    "mink==1.1.0",
     "mujoco",
     "numpy",
     "scipy",

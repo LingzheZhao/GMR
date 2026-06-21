@@ -2381,13 +2381,84 @@ class NatNetClient:
                 print(f"rb.id_num: {rb.id_num}")
 
         return frame
+    
+    def get_frame_upgraded(self):
+        # print("getting data")
+        mocap_data = self.data_queue.get(block=True)
+        self.latest_frame_number = mocap_data.prefix_data.frame_number
+        
+        skeleton = mocap_data.rigid_body_data
+        rb_ids = [rb.id_num for rb in skeleton.rigid_body_list if hasattr(rb, "id_num")]
+        
+        if not rb_ids:
+            return {}
+
+        # Determine ID mapping strategy
+        def try_mask_strategy(rb_id):
+            return (rb_id & 0xFFFF) in self.rigid_body_id_map
+
+        def try_shift_strategy(rb_id, base):
+            return (rb_id - base) in self.rigid_body_id_map
+
+        first_id = rb_ids[0]
+        if try_mask_strategy(first_id):
+            self._id_strategy = "mask"
+        else:
+            min_id = min(rb_ids)
+            base = min_id - 1
+            if try_shift_strategy(first_id, base):
+                self._id_strategy = "shift"
+                self._id_base = base
+            else:
+                # Check other IDs if first one doesn't match any strategy
+                for rb_id in rb_ids[1:]:
+                    if try_mask_strategy(rb_id):
+                        self._id_strategy = "mask"
+                        break
+                    elif try_shift_strategy(rb_id, base):
+                        self._id_strategy = "shift"
+                        self._id_base = base
+                        break
+                else:
+                    print(f"[NatNetClient] WARNING: cannot infer ID mapping strategy. "
+                        f"Will pass raw IDs through. Example IDs: {rb_ids[:8]}")
+                    self._id_strategy = "raw"
+
+        frame = {}
+        id_map_cache = {}  # Cache for quick lookup
+
+        for rb in skeleton.rigid_body_list:
+            raw_id = rb.id_num
+            
+            if self._id_strategy == "mask":
+                local_id = raw_id & 0xFFFF
+            elif self._id_strategy == "shift":
+                local_id = raw_id - self._id_base
+            else:
+                local_id = raw_id
+
+            # Try direct lookup first, then fallback
+            joint_name = id_map_cache.get(local_id)
+            if joint_name is None:
+                joint_name = self.rigid_body_id_map.get(local_id)
+                if joint_name is None and self._id_strategy != "raw":
+                    fallback_id = raw_id & 0xFFFF
+                    joint_name = self.rigid_body_id_map.get(fallback_id)
+                id_map_cache[local_id] = joint_name  # Cache the result
+
+            if joint_name is not None:
+                frame[joint_name] = [rb.pos, np.roll(rb.rot, 1)]
+
+        return frame
 
     def get_frame_number(self):
         return self.latest_frame_number
 
 def setup_optitrack(server_address, client_address, use_multicast):
     client = NatNetClient()
+    # print("Assigning local ip")
     client.set_client_address(client_address)
+    # print("Assigning optitrack server ip")
     client.set_server_address(server_address)
     client.set_use_multicast(use_multicast)
     # # set print level to 0

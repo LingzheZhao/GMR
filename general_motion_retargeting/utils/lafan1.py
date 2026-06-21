@@ -5,7 +5,7 @@ import general_motion_retargeting.utils.lafan_vendor.utils as utils
 from general_motion_retargeting.utils.lafan_vendor.extract import read_bvh
 
 
-def load_bvh_file(bvh_file, format="lafan1"):
+def load_lafan1_file(bvh_file):
     """
     Must return a dictionary with the following structure:
     {
@@ -17,30 +17,32 @@ def load_bvh_file(bvh_file, format="lafan1"):
     data = read_bvh(bvh_file)
     global_data = utils.quat_fk(data.quats, data.pos, data.parents)
 
-    rotation_matrix = np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]])
+    rotation_matrix = np.array([[0, 0, 1], [1, 0, 0], [0, 1, 0]])
     rotation_quat = R.from_matrix(rotation_matrix).as_quat(scalar_first=True)
+    rotation_inv_quat = R.from_matrix(rotation_matrix).inv().as_quat(scalar_first=True)
 
     frames = []
     for frame in range(data.pos.shape[0]):
         result = {}
         for i, bone in enumerate(data.bones):
             orientation = utils.quat_mul(rotation_quat, global_data[0][frame, i])
+            orientation = utils.quat_mul(orientation, rotation_inv_quat)
             position = global_data[1][frame, i] @ rotation_matrix.T / 100  # cm to m
-            result[bone] = [position, orientation]
-            
-        if format == "lafan1":
-            # Add modified foot pose
-            result["LeftFootMod"] = [result["LeftFoot"][0], result["LeftToe"][1]]
-            result["RightFootMod"] = [result["RightFoot"][0], result["RightToe"][1]]
-        elif format == "nokov":
-            result["LeftFootMod"] = [result["LeftFoot"][0], result["LeftToeBase"][1]]
-            result["RightFootMod"] = [result["RightFoot"][0], result["RightToeBase"][1]]
-        else:
-            raise ValueError(f"Invalid format: {format}")
-            
+            result[bone] = (position, orientation)
+
+        # Add modified foot pose
+        # result["LeftFootMod"] = (result["LeftFoot"][0], result["LeftToe"][1])
+        # result["RightFootMod"] = (result["RightFoot"][0], result["RightToe"][1])
+
+        # result["LeftFootMod"] = (result["LeftFoot"][0], result["LeftToeBase"][1])
+        # result["RightFootMod"] = (result["RightFoot"][0], result["RightToeBase"][1])
+
+        result["LeftFootMod"] = (result["LeftFoot"][0], result["LeftFoot"][1])
+        result["RightFootMod"] = (result["RightFoot"][0], result["RightFoot"][1])
+        
         frames.append(result)
     
-    # human_height = result["Head"][0][2] - min(result["LeftFootMod"][0][2], result["RightFootMod"][0][2])
+    human_height = result["Head"][0][2] - min(result["LeftFootMod"][0][2], result["RightFootMod"][0][2])
     # human_height = human_height + 0.2  # cm to m
     human_height = 1.75  # cm to m
 
