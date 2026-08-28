@@ -18,6 +18,7 @@ class GeneralMotionRetargeting:
         damping: float=5e-1, # change from 1e-1 to 1e-2.
         verbose: bool=False,
         fixed_joints: dict = None,  # joints to be fixed
+        max_joint_velocity: float = 3 * np.pi,  # rad/s; None disables the limit
     ) -> None:
 
         # load the robot model
@@ -68,8 +69,52 @@ class GeneralMotionRetargeting:
         self.task_errors1 = {}
         self.task_errors2 = {}
 
+        # --- IK inequality limits -------------------------------------------
+        # mink substitutes [ConfigurationLimit(model)] when solve_ik is called
+        # with limits=None, so position limits were already enforced -- but
+        # *only* position limits.  ConfigurationLimit is a barrier on where the
+        # joint may be, never on how fast it may get there: it parks a joint
+        # exactly on its jnt_range bound for as long as the task target keeps
+        # pushing past it, and the instant the target reverses it places no
+        # bound at all on the return.  retarget() takes up to
+        # 2 * (1 + max_iter) = 22 integration steps per call, so everything the
+        # blocked joint could not do while parked is released inside a single
+        # output frame.  Observed on a real clip: left_hip_yaw_joint held at
+        # exactly -1.55 rad for 8 frames, then +1.9106 rad in one 20 ms frame
+        # (95.5 rad/s), against a corpus that is otherwise <= 16.5 rad/s at
+        # p99.9.  That is windup at a clamped DoF, and the anti-windup is a
+        # bound on the per-solve displacement, which is what VelocityLimit is.
+        #
+        # The cap is hand-authored, uniform over every hinge, and reads nothing
+        # dynamic from the model (mink.VelocityLimit consumes only this dict
+        # plus jnt_type/jnt_dofadr), so it stays revision-independent -- the
+        # same property that makes GMR's position limits shared by both G1
+        # revisions.  3*pi rad/s is upstream GMR's own VELOCITY_LIMITS value.
+        # Per output frame at 50 Hz that bounds |dq| by
+        #     22 * 3*pi * model.opt.timestep / 0.02 = 20.7 rad/s.
+        self.max_joint_velocity = max_joint_velocity
+        self.ik_limits = [mink.ConfigurationLimit(self.model)]
+        if max_joint_velocity is not None:
+            velocity_limits = {}
+            for jnt in range(self.model.njnt):
+                if self.model.jnt_type[jnt] not in (
+                    mj.mjtJoint.mjJNT_HINGE,
+                    mj.mjtJoint.mjJNT_SLIDE,
+                ):
+                    continue  # free/ball joints are not 1-DoF; leave them alone
+                name = mj.mj_id2name(self.model, mj.mjtObj.mjOBJ_JOINT, jnt)
+                if name:
+                    velocity_limits[name] = max_joint_velocity
+            if velocity_limits:
+                self.ik_limits.append(
+                    mink.VelocityLimit(self.model, velocity_limits)
+                )
+            if verbose:
+                print(f"[GMR] velocity limit {max_joint_velocity:.4f} rad/s on "
+                      f"{len(velocity_limits)} joints")
+
         self.setup_retarget_configuration()
-        
+
         self.fixed_joints = fixed_joints or {}
         self.fixed_joint_indices = {}
         if self.fixed_joints:
@@ -154,7 +199,8 @@ class GeneralMotionRetargeting:
             curr_error = self.error1()
             dt = self.configuration.model.opt.timestep
             vel1 = mink.solve_ik(
-                self.configuration, self.tasks1, dt, self.solver, self.damping
+                self.configuration, self.tasks1, dt, self.solver, self.damping,
+                limits=self.ik_limits
             )
             self.configuration.integrate_inplace(vel1, dt)
             next_error = self.error1()
@@ -163,7 +209,8 @@ class GeneralMotionRetargeting:
                 curr_error = next_error
                 dt = self.configuration.model.opt.timestep
                 vel1 = mink.solve_ik(
-                    self.configuration, self.tasks1, dt, self.solver, self.damping
+                    self.configuration, self.tasks1, dt, self.solver, self.damping,
+                    limits=self.ik_limits
                 )
                 self.configuration.integrate_inplace(vel1, dt)
                 next_error = self.error1()
@@ -173,7 +220,8 @@ class GeneralMotionRetargeting:
             curr_error = self.error2()
             dt = self.configuration.model.opt.timestep
             vel2 = mink.solve_ik(
-                self.configuration, self.tasks2, dt, self.solver, self.damping
+                self.configuration, self.tasks2, dt, self.solver, self.damping,
+                limits=self.ik_limits
             )
             self.configuration.integrate_inplace(vel2, dt)
             next_error = self.error2()
@@ -183,7 +231,8 @@ class GeneralMotionRetargeting:
                 # Solve the IK problem with the second task
                 dt = self.configuration.model.opt.timestep
                 vel2 = mink.solve_ik(
-                    self.configuration, self.tasks2, dt, self.solver, self.damping
+                    self.configuration, self.tasks2, dt, self.solver, self.damping,
+                    limits=self.ik_limits
                 )
                 self.configuration.integrate_inplace(vel2, dt)
                 
